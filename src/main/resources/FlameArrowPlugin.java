@@ -1,60 +1,186 @@
 package com.example.flamearrow;
 
-import org.bukkit.Location;
-import org.bukkit.Tag;
-import org.bukkit.entity.AbstractArrow;
-import org.bukkit.entity.Arrow;
-import org.bukkit.entity.LivingEntity;
-import org.bukkit.entity.Player;
-import org.bukkit.event.EventHandler;
-import org.bukkit.event.EventPriority;
-import org.bukkit.event.Listener;
-import org.bukkit.event.entity.EntityDamageByEntityEvent;
-import org.bukkit.event.entity.ProjectileHitEvent;
+import io.papermc.paper.command.brigadier.Commands;
+import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.*;
+import org.bukkit.entity.*;
+import org.bukkit.event.*;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.*;
+import org.bukkit.event.player.*;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
+import java.util.*;
 
 public class FlameArrowPlugin extends JavaPlugin implements Listener {
-
     private static final String ARROW_TAG = "flame_sword_hidden_arrow";
+    private static final long COOLDOWN_MS = 10_000L;
+    private static final int COOLDOWN_TICKS = 200;
+    private static final double SKILL_RANGE = 15.0; // 右鍵技能鎖定距離（15 格）
+
+    private NamespacedKey swordKey;
+    private final Set<UUID> pinned = new HashSet<>();
+    private final Map<UUID, UUID> arrowToTarget = new HashMap<>();
+    private final Map<UUID, Long> cooldowns = new HashMap<>();
 
     @Override
     public void onEnable() {
+        this.swordKey = new NamespacedKey(this, "exclusive_flame_sword");
         getServer().getPluginManager().registerEvents(this, this);
-        getLogger().info("FlameArrowSword 已成功載入！");
+        getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, e -> e.registrar().register(
+            Commands.literal("givesword")
+                .requires(s -> s.getSender().hasPermission("flamearrow.give"))
+                .executes(ctx -> {
+                    if (ctx.getSource().getSender() instanceof Player p) {
+                        p.getInventory().addItem(createSword());
+                        p.sendMessage(Component.text("已獲得專屬武器：烈焰審判之劍！", NamedTextColor.GOLD));
+                    }
+                    return 1;
+                }).build(), "取得專屬烈焰審判之劍"
+        ));
     }
 
-    @EventHandler(priority = EventPriority.NORMAL, ignoreCancelled = true)
-    public void onSwordHit(EntityDamageByEntityEvent event) {
-        // 確認攻擊者是玩家，且受擊者是生物/玩家
-        if (!(event.getDamager() instanceof Player attacker)) return;
-        if (!(event.getEntity() instanceof LivingEntity target)) return;
-
-        // 確認玩家主手拿的是「劍」（包含木劍、石劍、鐵劍、金劍、鑽石劍、獄髓劍等）
-        ItemStack weapon = attacker.getInventory().getItemInMainHand();
-        if (!Tag.ITEMS_SWORDS.isTagged(weapon.getType())) return;
-
-        // 計算目標頭頂上方的位置（身高 + 1.5 格）
-        Location spawnLoc = target.getLocation().add(0, target.getHeight() + 1.5, 0);
-
-        // 在該位置生成箭矢並設定屬性
-        target.getWorld().spawn(spawnLoc, Arrow.class, arrow -> {
-            arrow.setShooter(attacker);                   // 歸屬為攻擊者（擊殺算在玩家頭上）
-            arrow.setDamage(50.0);                        // 基礎傷害設為 50
-            arrow.setFireTicks(200);                      // 箭矢燃燒（命中會點燃目標）
-            arrow.setVisibleByDefault(false);             // 隱形（所有玩家皆看不到箭矢實體）
-            arrow.setPickupStatus(AbstractArrow.PickupStatus.DISALLOWED); // 禁止撿取
-            arrow.setVelocity(new Vector(0, -1.5, 0));    // 垂直向下高速射擊
-            arrow.addScoreboardTag(ARROW_TAG);            // 加上標記方便後續清理
-        });
+    private ItemStack createSword() {
+        ItemStack sword = new ItemStack(Material.NETHERITE_SWORD);
+        ItemMeta meta = sword.getItemMeta();
+        if (meta != null) {
+            meta.displayName(Component.text("烈焰審判之劍", NamedTextColor.GOLD, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+            meta.lore(List.of(
+                Component.text("右鍵鎖定目標：將其釘在原地並發出鐵砧巨響", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                Component.text("從 8 格高空緩緩降下烈焰軌跡箭矢（傷害 50）", NamedTextColor.RED).decoration(TextDecoration.ITALIC, false),
+                Component.text("冷卻時間：10 秒（冷卻期間可正常左鍵揮砍）", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
+            ));
+            meta.setUnbreakable(true);
+            meta.getPersistentDataContainer().set(swordKey, PersistentDataType.BYTE, (byte) 1);
+            sword.setItemMeta(meta);
+        }
+        return sword;
     }
 
-    // 箭矢擊中目標或方塊後立即移除，避免殘留在地上
-    @EventHandler
-    public void onArrowHit(ProjectileHitEvent event) {
-        if (event.getEntity() instanceof Arrow arrow && arrow.getScoreboardTags().contains(ARROW_TAG)) {
-            arrow.remove();
+    private boolean isSword(ItemStack item) {
+        return item != null && item.hasItemMeta() && item.getItemMeta().getPersistentDataContainer().has(swordKey, PersistentDataType.BYTE);
+    }
+
+    private void unpin(UUID id) {
+        if (id != null && pinned.remove(id)) {
+            Entity e = Bukkit.getEntity(id);
+            if (e instanceof LivingEntity le) {
+                le.removePotionEffect(PotionEffectType.SLOWNESS);
+                le.removePotionEffect(PotionEffectType.JUMP_BOOST);
+            }
+            if (e instanceof Mob mob) mob.setAware(true);
+            if (e instanceof Player p && p.isOnline()) p.sendActionBar(Component.text("定身已解除！", NamedTextColor.GREEN));
         }
     }
+
+    // 執行定身與高空落箭技能
+    private void castJudgementSkill(Player caster, LivingEntity target) {
+        pinned.add(target.getUniqueId());
+        target.setVelocity(new Vector(0, 0, 0));
+        target.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 100, 254, false, false));
+        target.addPotionEffect(new PotionEffect(PotionEffectType.JUMP_BOOST, 100, 250, false, false));
+        target.getWorld().playSound(target.getLocation(), Sound.BLOCK_ANVIL_LAND, 1.0f, 0.9f);
+        if (target instanceof Mob mob) mob.setAware(false);
+        if (target instanceof Player p) p.sendActionBar(Component.text("你被烈焰審判之劍釘在原地了！", NamedTextColor.RED));
+        Bukkit.getScheduler().runTask(this, () -> { if (pinned.contains(target.getUniqueId())) target.setVelocity(new Vector(0, 0, 0)); });
+
+        Location loc = target.getLocation().add(0, target.getHeight() + 8.0, 0);
+        Arrow arrow = target.getWorld().spawn(loc, Arrow.class, a -> {
+            a.setShooter(caster);
+            a.setGravity(false);
+            a.setDamage(142.8);
+            a.setFireTicks(200);
+            a.setVisibleByDefault(false);
+            a.setPickupStatus(AbstractArrow.PickupStatus.DISALLOWED);
+            a.setVelocity(new Vector(0, -0.35, 0));
+            a.addScoreboardTag(ARROW_TAG);
+        });
+
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (!arrow.isValid() || arrow.isDead() || arrow.isOnGround()) { cancel(); return; }
+                arrow.getWorld().spawnParticle(Particle.FLAME, arrow.getLocation(), 8, 0.08, 0.08, 0.08, 0.01);
+            }
+        }.runTaskTimer(this, 0L, 1L);
+
+        UUID tid = target.getUniqueId(), aid = arrow.getUniqueId();
+        arrowToTarget.put(aid, tid);
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (arrowToTarget.remove(aid) != null) { unpin(tid); if (arrow.isValid()) arrow.remove(); }
+        }, 100L);
+    }
+
+    // 右鍵對準空氣或方塊發動技能（射線追蹤鎖定目標）
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onRightClick(PlayerInteractEvent e) {
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        if (!isSword(e.getItem())) return;
+
+        Player player = e.getPlayer();
+        Long expire = cooldowns.get(player.getUniqueId());
+        if (expire != null && System.currentTimeMillis()  entity instanceof LivingEntity && !entity.getUniqueId().equals(player.getUniqueId())
+        );
+
+        if (result != null && result.getHitEntity() instanceof LivingEntity target) {
+            cooldowns.put(player.getUniqueId(), System.currentTimeMillis() + COOLDOWN_MS);
+            player.setCooldown(e.getItem().getType(), COOLDOWN_TICKS);
+            castJudgementSkill(player, target);
+        } else {
+            player.sendActionBar(Component.text("前方 15 格內沒有鎖定到目標！", NamedTextColor.GRAY));
+        }
+    }
+
+    // 貼身直接右鍵點擊實體時也觸發技能
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onRightClickEntity(PlayerInteractEntityEvent e) {
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        Player player = e.getPlayer();
+        ItemStack weapon = player.getInventory().getItemInMainHand();
+        if (!isSword(weapon) || !(e.getRightClicked() instanceof LivingEntity target)) return;
+
+        Long expire = cooldowns.get(player.getUniqueId());
+        if (expire != null && System.currentTimeMillis() < expire) {
+            double sec = (expire - System.currentTimeMillis()) / 1000.0;
+            player.sendActionBar(Component.text(String.format("烈焰審判冷卻中：剩餘 %.1f 秒", sec), NamedTextColor.YELLOW));
+            return;
+        }
+
+        cooldowns.put(player.getUniqueId(), System.currentTimeMillis() + COOLDOWN_MS);
+        player.setCooldown(weapon.getType(), COOLDOWN_TICKS);
+        castJudgementSkill(player, target);
+    }
+
+    @EventHandler
+    public void onArrowHit(ProjectileHitEvent e) {
+        if (e.getEntity() instanceof Arrow a && a.getScoreboardTags().contains(ARROW_TAG)) {
+            unpin(arrowToTarget.remove(a.getUniqueId()));
+            a.remove();
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onMove(PlayerMoveEvent e) {
+        if (pinned.contains(e.getPlayer().getUniqueId())) {
+            Location f = e.getFrom(), t = e.getTo();
+            if (f.getX() != t.getX() || f.getY() != t.getY() || f.getZ() != t.getZ()) {
+                Location l = f.clone(); l.setYaw(t.getYaw()); l.setPitch(t.getPitch()); e.setTo(l);
+            }
+        }
+    }
+
+    @EventHandler public void onDeath(EntityDeathEvent e) { unpin(e.getEntity().getUniqueId()); }
+    @EventHandler public void onQuit(PlayerQuitEvent e) { unpin(e.getPlayer().getUniqueId()); cooldowns.remove(e.getPlayer().getUniqueId()); }
 }
